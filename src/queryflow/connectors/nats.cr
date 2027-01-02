@@ -28,18 +28,26 @@ module QueryFlow
     module FastNatsJsonDecoder
       extend self
 
+      # Precomputed powers of 10 (`10^0`..`10^15`) for fast decimal fraction scaling.
       private POW10 = {
         1.0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7,
         1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15,
       }
 
+      # Precomputed schema field metadata used for zero-allocation key matching during JSON decode.
       private struct FieldPlan
+        # Pointer to the field's UTF-8 name bytes.
         getter name_ptr : Pointer(UInt8)
+        # Byte length of the field's name.
         getter name_len : Int32
+        # First byte of the field's name for fast mismatch rejection.
         getter first_byte : UInt8
+        # Arrow `TypeKind` of the target column.
         getter kind : Arrow::TypeKind
+        # Full `Arrow::DataType` of the target column.
         getter data_type : Arrow::DataType
 
+        # Extracts pointer, length, and type metadata from `field`.
         def initialize(field : Arrow::Field)
           @name_ptr = field.name.to_unsafe
           @name_len = field.name.bytesize
@@ -74,6 +82,7 @@ module QueryFlow
         PayloadDecoder.decode(String.new(bytes), schema, PayloadFormat::Json, pool)
       end
 
+      # Returns `true` if `schema` has 1..64 scalar columns supported by the zero-DOM fast path.
       private def supported_schema?(schema : Arrow::Schema) : Bool
         return false if schema.size == 0 || schema.size > 64
         schema.fields.all? do |f|
@@ -88,11 +97,13 @@ module QueryFlow
         end
       end
 
+      # Returns `true` if byte `b` is JSON whitespace (space, LF, CR, or tab).
       @[AlwaysInline]
       private def ws?(b : UInt8) : Bool
         b == 0x20_u8 || b == 0x0A_u8 || b == 0x0D_u8 || b == 0x09_u8
       end
 
+      # Advances `pos` past any JSON whitespace up to `limit`.
       @[AlwaysInline]
       private def skip_ws(ptr : Pointer(UInt8), pos : Int32, limit : Int32) : Int32
         while pos < limit && ws?(ptr[pos])
@@ -101,6 +112,7 @@ module QueryFlow
         pos
       end
 
+      # Matches a JSON key slice against `plans`, checking `expected` first for ordered objects.
       @[AlwaysInline]
       private def match_field(
         plans : Pointer(FieldPlan),
@@ -129,6 +141,7 @@ module QueryFlow
         -1
       end
 
+      # Scans a quoted JSON string with no escape sequences, returning `{start_ptr, len, next_pos}` or `-1` on escape/error.
       @[AlwaysInline]
       private def parse_unescaped_string(ptr : Pointer(UInt8), pos : Int32, limit : Int32) : {Pointer(UInt8), Int32, Int32}
         # Expects ptr[pos] == '"'
@@ -146,6 +159,7 @@ module QueryFlow
         {Pointer(UInt8).null, -1, -1}
       end
 
+      # Parses a signed 64-bit JSON integer token, returning `{value, next_pos}` or `-1` on overflow/float/error.
       @[AlwaysInline]
       private def parse_i64(ptr : Pointer(UInt8), pos : Int32, limit : Int32) : {Int64, Int32}
         p = pos
@@ -180,6 +194,7 @@ module QueryFlow
         {neg ? -val : val, p}
       end
 
+      # Parses an unsigned 64-bit JSON integer token, returning `{value, next_pos}` or `-1` on overflow/float/error.
       @[AlwaysInline]
       private def parse_u64(ptr : Pointer(UInt8), pos : Int32, limit : Int32) : {UInt64, Int32}
         p = pos
@@ -207,6 +222,7 @@ module QueryFlow
         {val, p}
       end
 
+      # Parses a JSON number token as `Float64`, returning `{value, next_pos}` or `-1` on syntax error.
       @[AlwaysInline]
       private def parse_f64(ptr : Pointer(UInt8), pos : Int32, limit : Int32) : {Float64, Int32}
         start = pos
@@ -271,6 +287,7 @@ module QueryFlow
         end
       end
 
+      # Parses a JSON `true` or `false` literal, returning `{value, next_pos}` or `-1` on mismatch.
       @[AlwaysInline]
       private def parse_bool(ptr : Pointer(UInt8), pos : Int32, limit : Int32) : {Bool, Int32}
         if pos + 4 <= limit && ptr[pos] == 't'.ord.to_u8 &&
@@ -284,6 +301,7 @@ module QueryFlow
         {false, -1}
       end
 
+      # Parses a JSON `null` literal, returning `next_pos` or `-1` on mismatch.
       @[AlwaysInline]
       private def parse_null(ptr : Pointer(UInt8), pos : Int32, limit : Int32) : Int32
         if pos + 4 <= limit && ptr[pos] == 'n'.ord.to_u8 &&
@@ -293,6 +311,7 @@ module QueryFlow
         -1
       end
 
+      # Skips over an arbitrary JSON value (used for unknown/unprojected fields), returning `next_pos` or `-1`.
       private def skip_json_value(ptr : Pointer(UInt8), pos : Int32, limit : Int32) : Int32
         return -1 if pos >= limit
         case ptr[pos]
@@ -361,6 +380,7 @@ module QueryFlow
         end
       end
 
+      # Attempts zero-DOM decoding of `bytes` into an `Arrow::RecordBatch`, returning `nil` to trigger fallback.
       private def try_decode(
         bytes : Bytes,
         schema : Arrow::Schema,
@@ -613,12 +633,14 @@ module QueryFlow
 
       # Lightweight growable column writer for multi-row NDJSON streaming decode.
       private class FastBoolBuilder
+        # Number of boolean elements appended so far.
         getter length : Int32 = 0
         @bits : Arrow::AlignedBuffer
         @cap_bits : Int32
         @validity : Arrow::ValidityBitmapBuilder
         @pool : Arrow::MemoryPool
 
+        # Allocates bit and validity buffers with space for at least `initial_cap` booleans.
         def initialize(initial_cap : Int32, @pool : Arrow::MemoryPool)
           words = Arrow::ValidityBitmap.words_for_bits(Math.max(64, initial_cap))
           @bits = Arrow::AlignedBuffer.allocate(words * 8, pool: @pool, zero: true)
@@ -626,6 +648,7 @@ module QueryFlow
           @validity = Arrow::ValidityBitmapBuilder.new(initial_cap, pool: @pool)
         end
 
+        # Appends a non-null boolean value `v`.
         @[AlwaysInline]
         def append(v : Bool) : Nil
           grow if @length >= @cap_bits
@@ -634,6 +657,7 @@ module QueryFlow
           @length += 1
         end
 
+        # Appends a null boolean slot.
         @[AlwaysInline]
         def append_null : Nil
           grow if @length >= @cap_bits
@@ -641,17 +665,20 @@ module QueryFlow
           @length += 1
         end
 
+        # Transfers ownership of the accumulated buffers into a finalized `Arrow::BooleanArray`.
         def finish : Arrow::BooleanArray
           len = @length
           @length = 0
           Arrow::BooleanArray.new(Arrow::ValidityBitmap.new(@bits, 0, len), @validity.finish, len)
         end
 
+        # Releases the underlying off-GC buffers without finalizing.
         def release : Nil
           @bits.release
           @validity.release
         end
 
+        # Doubles the bit buffer capacity while preserving previously appended bits.
         private def grow : Nil
           new_words = Arrow::ValidityBitmap.words_for_bits(@cap_bits * 2)
           new_buf = Arrow::AlignedBuffer.allocate(new_words * 8, pool: @pool, zero: true)
@@ -663,6 +690,7 @@ module QueryFlow
         end
       end
 
+      # Union of typed columnar builders used by the multi-row NDJSON fast-path decoder.
       private alias FastColBuilder = Arrow::PrimitiveArrayBuilder(Int8) |
                                      Arrow::PrimitiveArrayBuilder(Int16) |
                                      Arrow::PrimitiveArrayBuilder(Int32) |
@@ -676,6 +704,7 @@ module QueryFlow
                                      FastBoolBuilder |
                                      Arrow::Utf8ViewArrayBuilder
 
+      # Decodes a multi-row NDJSON buffer directly into columnar builders, returning `nil` on fallback.
       private def try_decode_multi(
         ptr : Pointer(UInt8),
         start_pos : Int32,
@@ -1204,7 +1233,9 @@ module QueryFlow
         write_line(io, indent, parts.join(' '))
       end
 
+      # Live `RecordBatchStream` backed by an active Core NATS or JetStream subscription.
       private class NatsStream < RecordBatchStream
+        # Output Arrow schema emitted by this stream.
         getter schema : Arrow::Schema
 
         @client : NATS::Client
@@ -1217,6 +1248,7 @@ module QueryFlow
         @drain_ch = Channel(Nil).new(1)
         @subscription : NATS::Subscription? = nil
 
+        # Subscribes to the NATS subject or JetStream consumer and flushes the SUB command.
         def initialize(
           @client : NATS::Client,
           subject : String,
@@ -1269,6 +1301,7 @@ module QueryFlow
           end
         end
 
+        # Receives the next decoded `StreamMessage` from the subscription channel.
         def next_message : StreamMessage
           return EndOfStream.new if @closed.get
 
@@ -1288,6 +1321,7 @@ module QueryFlow
           msg
         end
 
+        # Unsubscribes, drains buffered batches, and waits for in-flight callbacks to finish.
         def close : Nil
           return if @closed.swap(true)
 
@@ -1318,17 +1352,20 @@ module QueryFlow
           drain_channel
         end
 
+        # Best-effort unsubscribe and flush for `sub`, ignoring transport errors on shutdown.
         private def unsubscribe_safe(sub : NATS::Subscription) : Nil
           @client.unsubscribe(sub) rescue nil
           @client.flush! rescue nil
         end
 
+        # Releases any remaining `Arrow::RecordBatch`es buffered in `@channel`.
         private def drain_channel : Nil
           while (queued = @channel.receive?)
             queued.release if queued.is_a?(Arrow::RecordBatch)
           end
         end
 
+        # Decodes an incoming message payload, enforces `fetch`, sends it downstream, and invokes `on_accepted`.
         private def handle_payload(
           payload : String,
           format : PayloadFormat,
